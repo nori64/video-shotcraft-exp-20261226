@@ -1,0 +1,132 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>video-shotcraft ? ブランドフィルム</title>
+<style>
+:root{color-scheme:light;--ink:#17202b;--muted:#75808c;--paper:#f5f3ee;--line:#e4e1db}
+*{box-sizing:border-box}body{margin:0;background:var(--paper);color:var(--ink);font-family:system-ui,-apple-system,"Segoe UI",sans-serif;min-height:100vh;display:grid;place-items:center;padding:22px}
+.shell{width:min(100%,1040px)}.stage-wrap{position:relative;width:100%;aspect-ratio:16/9;background:#111820;border-radius:14px;overflow:hidden;box-shadow:0 24px 70px #18212b22;isolation:isolate}
+canvas{display:block;width:100%;height:100%}.caption{position:absolute;left:5.2%;bottom:8%;z-index:2;color:white;background:rgba(10,16,24,.55);padding:.28em .6em;border-radius:.45em;font-size:clamp(14px,2.25vw,24px);font-weight:650;letter-spacing:.015em;text-shadow:0 2px 15px #071018a8;pointer-events:none;opacity:0;transform:translateY(5px);transition:opacity .12s linear}
+.controls{display:flex;align-items:center;gap:12px;padding:14px 2px 0}.button{border:0;border-radius:9px;background:#17202b;color:#fff;font:600 14px system-ui;padding:10px 16px;cursor:pointer;white-space:nowrap}.button:hover{background:#303a46}.button.secondary{background:#e8e5de;color:#27313d;padding:9px 12px}.button:focus-visible,input:focus-visible{outline:3px solid #748cff;outline-offset:2px}.seek{appearance:none;flex:1;min-width:25px;height:5px;border-radius:5px;background:#d6d4ce;cursor:pointer}.seek::-webkit-slider-thumb{appearance:none;width:15px;height:15px;border-radius:50%;background:#17202b;border:2px solid #fff;box-shadow:0 1px 4px #0003}.seek::-moz-range-thumb{width:12px;height:12px;border-radius:50%;background:#17202b;border:2px solid #fff}.time{font:12px ui-monospace,Consolas,monospace;color:#58616b;white-space:nowrap;font-variant-numeric:tabular-nums}.credits{margin:12px 2px 0;color:#78818a;font-size:11px;line-height:1.5}@media(max-width:520px){body{padding:12px}.stage-wrap{border-radius:9px}.controls{gap:7px;padding-top:10px}.button{font-size:12px;padding:9px 11px}.button.secondary{padding:8px 9px}.time{font-size:10px}.credits{font-size:10px}}
+</style>
+</head>
+<body>
+<main class="shell">
+  <div class="stage-wrap" id="stageWrap">
+    <canvas id="film" aria-label="video-shotcraft ブランドフィルム"></canvas>
+    <div class="caption" id="caption" aria-live="off"></div>
+  </div>
+  <div class="controls" aria-label="動画コントロール">
+    <button class="button" id="play" type="button">? 再生</button>
+    <input class="seek" id="seek" type="range" min="0" max="16" step="0.01" value="0" aria-label="再生位置">
+    <span class="time" id="time">00:00 / 00:16</span>
+    <button class="button secondary" id="sound" type="button" aria-pressed="true">音 ON</button>
+  </div>
+  <p class="credits">Skill: video-shotcraft (Vincentwei1021/video-shotcraft, Apache-2.0) / Built by Codex / Renderer: HTML live render (MP4 export skipped if ffmpeg is not installed)</p>
+</main>
+<script>
+const W = 960;
+const H = 540;
+const FPS = 30;
+const DUR = 16;
+const N_FRAMES = 480;
+// この1色を変えると、フィルム全体のアクセントカラーをまとめて変更できます。
+const MAIN_COLOR = '#ff5b52';
+const SHOTS = [
+  {id:'text-as-mask', start:0, end:3.5, palette:{paper:'#f2f0ea',ink:'#15212d',panel:'#142231',blue:'#3978ff',teal:'#34d8c4',warm:'#ffd47a'}, caption:'Web画面から、PVを作る'},
+  {id:'spotlight-hero-card', start:3.5, end:7.5, palette:{paper:'#090c11',ink:'#f5f2ed',panel:'#171d26',blue:'#536dff',teal:'#55d9c4',warm:'#f2cb8c'}, caption:'演出は、124枚のレシピカードから選ぶ'},
+  {id:'space-camera-moves', start:7.5, end:12, palette:{paper:'#eae8e2',ink:'#17202b',panel:'#fcfbf8',blue:'#4a6ff0',teal:'#58c9bb',warm:'#c5ccd5'}, caption:'ページを分解して、動きを付ける'},
+  {id:'logo-shrink-wordmark-lockup', start:12, end:16, palette:{paper:'#111820',ink:'#f5f4f0',panel:'#202a35',blue:'#7787ff',teal:'#72dbca',warm:'#f0c879'}, caption:'コードで描くから、後から直せる', endCardStart:14.5}
+];
+const canvas=document.getElementById('film'), ctx=canvas.getContext('2d');
+const captionEl=document.getElementById('caption'),seek=document.getElementById('seek'),timeEl=document.getElementById('time'),playBtn=document.getElementById('play'),soundBtn=document.getElementById('sound');
+canvas.width=W;canvas.height=H;seek.max=DUR;
+let now=0, playing=false, lastTick=0, raf=0, audioCtx=null, master=null, soundOn=true, toneTimer=0;
+const clamp=(v,a=0,b=1)=>Math.max(a,Math.min(b,v));
+const mix=(a,b,p)=>a+(b-a)*p;
+const smooth=p=>{p=clamp(p);return p*p*(3-2*p)};
+const outCubic=p=>1-Math.pow(1-clamp(p),3);
+const easeBack=p=>{p=clamp(p);const c=1.7;return 1+(c+1)*Math.pow(p-1,3)+c*Math.pow(p-1,2)};
+function roundRect(c,x,y,w,h,r,fill,stroke,lw=1){c.beginPath();c.roundRect(x,y,w,h,r);if(fill){c.fillStyle=fill;c.fill()}if(stroke){c.lineWidth=lw;c.strokeStyle=stroke;c.stroke()}}
+function text(c,s,x,y,size,color,weight=600,align='left'){c.fillStyle=color;c.font=`${weight} ${size}px system-ui,-apple-system,"Segoe UI",sans-serif`;c.textAlign=align;c.textBaseline='middle';c.fillText(s,x,y)}
+function line(c,x1,y1,x2,y2,color,w=1){c.beginPath();c.moveTo(x1,y1);c.lineTo(x2,y2);c.strokeStyle=color;c.lineWidth=w;c.stroke()}
+function card(c,x,y,w,h,p,alpha=1){c.save();c.globalAlpha=alpha;roundRect(c,x,y,w,h,12,p.panel);roundRect(c,x+14,y+14,34,7,4,p.blue);roundRect(c,x+14,y+30,w*.42,5,3,p.ink+'55');roundRect(c,x+14,y+43,w*.27,4,2,p.ink+'2a');c.restore()}
+function drawMaskShot(t,p){
+  const u=t-SHOTS[0].start, drift=150-300*smooth(u/3.2), push=1+0.025*smooth(u/3.5);
+  ctx.fillStyle=p.paper;ctx.fillRect(0,0,W,H);
+  const glow=ctx.createRadialGradient(470,215,35,480,250,610);glow.addColorStop(0,'#ffffff');glow.addColorStop(1,p.paper);ctx.fillStyle=glow;ctx.fillRect(0,0,W,H);
+  const m=document.createElement('canvas');m.width=W;m.height=H;const mc=m.getContext('2d');mc.fillStyle='#fff';mc.textAlign='center';mc.textBaseline='middle';mc.font='900 166px system-ui,-apple-system,"Segoe UI",sans-serif';mc.letterSpacing='-8px';mc.fillText('SHOTCRAFT',480,270);
+  const art=document.createElement('canvas');art.width=W;art.height=H;const a=art.getContext('2d');a.fillStyle=p.panel;a.fillRect(0,0,W,H);
+  a.save();a.translate(drift,0);a.scale(1.13,1.13);a.translate(-65,-20);
+  text(a,'video-shotcraft  /  MOTION STUDIO',82,76,16,'#dfeaf4',700);
+  roundRect(a,70,104,820,310,18,'#1a2939','#304456',1);
+  text(a,'Render throughput',98,138,15,'#aab9c8',600);text(a,'01 / 04',850,138,12,'#8298ac',650,'right');
+  for(let i=0;i<6;i++){const yy=187+i*34;line(a,96,yy,860,yy,'#ffffff13',1)}
+  a.beginPath();for(let i=0;i<=90;i++){const x=96+i*8.2,y=318-((Math.sin(i*.17+u*1.1)*19+Math.sin(i*.053+u*.7)*28+72));i?a.lineTo(x,y):a.moveTo(x,y)}a.lineTo(834,360);a.lineTo(96,360);a.closePath();const grad=a.createLinearGradient(0,215,0,360);grad.addColorStop(0,p.blue+'d9');grad.addColorStop(1,p.blue+'0a');a.fillStyle=grad;a.fill();a.beginPath();for(let i=0;i<=90;i++){const x=96+i*8.2,y=318-((Math.sin(i*.17+u*1.1)*19+Math.sin(i*.053+u*.7)*28+72));i?a.lineTo(x,y):a.moveTo(x,y)}a.strokeStyle=p.teal;a.lineWidth=3;a.stroke();
+  for(let i=0;i<18;i++){const bh=18+((i*17)%45)+10*Math.sin(u*2+i*.7);roundRect(a,98+i*19,390-bh,12,bh,4,i>12?p.teal:p.blue)}
+  text(a,'1,240',795,236,26,'#f3f5f7',750,'right');text(a,'FRAMES / SEC',795,256,9,'#9fb1c2',650,'right');
+  a.restore();a.globalCompositeOperation='destination-in';a.drawImage(m,0,0);ctx.save();ctx.translate(480,270);ctx.scale(push,push);ctx.translate(-480,-270);ctx.drawImage(art,0,0);ctx.restore();
+  // Keep a clean porcelain field around the type window; subtle linework makes the mask read as a cutout.
+  ctx.strokeStyle='#15212d12';ctx.lineWidth=1;for(let i=0;i<7;i++)line(ctx,30,65+i*65,260,65+i*65,'#15212d0a');
+}
+function drawSpotlight(t,p){
+  const u=t-SHOTS[1].start;ctx.fillStyle=p.paper;ctx.fillRect(0,0,W,H);
+  const cards=[{x:90,y:176,w:204,h:160,label:'page-transition'},{x:378,y:155,w:220,h:190,label:'spotlight-hero-card'},{x:670,y:176,w:204,h:160,label:'depth-layer'}];
+  // Gentle stage sweep through three stations, then a card-shaped pool.
+  const points=[[-40,270],[210,255],[415,270],[480,252]], q=clamp(u/1.2)*3, j=Math.min(2,Math.floor(q)), f=smooth(q-j), lx=mix(points[j][0],points[j+1][0],f), ly=mix(points[j][1],points[j+1][1],f);
+  for(let i=0;i<cards.length;i++){const c=cards[i],is=i===1;ctx.save();ctx.globalAlpha=is?1:.34;roundRect(ctx,c.x,c.y,c.w,c.h,14,is?'#202a35':'#131a23',is?'#ffffff2b':'#ffffff12',1);text(ctx,c.label,c.x+16,c.y+30,is?14:11,is?'#f4f2ed':'#b7c0ca',700);for(let k=0;k<3;k++)roundRect(ctx,c.x+16,c.y+58+k*23,c.w*(.72-k*.12),5,3,is?'#667383':'#424b56');if(is){for(let k=0;k<4;k++)roundRect(ctx,c.x+18+k*42,c.y+144-(k%2)*18,29,24,5,k===1?MAIN_COLOR:'#536dff')}ctx.restore()}
+  // Warm volumetric cone and soft pool; fade into a precisely lit hero-card aperture.
+  ctx.save();ctx.globalCompositeOperation='screen';ctx.globalAlpha=.16*(1-smooth((u-1.45)/.5));ctx.beginPath();ctx.moveTo(lx+170,0);ctx.lineTo(lx+355,0);ctx.lineTo(lx+160,315);ctx.lineTo(lx-95,315);ctx.closePath();const beam=ctx.createLinearGradient(lx,0,lx,330);beam.addColorStop(0,'#fff1cf00');beam.addColorStop(.45,'#f2cb8c28');beam.addColorStop(1,'#fff1cf00');ctx.fillStyle=beam;ctx.fill();ctx.restore();
+  const gx=u<1.55?lx:488,gy=u<1.55?ly:247,rad=ctx.createRadialGradient(gx,gy,18,gx,gy,310);rad.addColorStop(0,'#fff5dc3a');rad.addColorStop(.55,'#ffe7bf14');rad.addColorStop(1,'#00000000');ctx.fillStyle=rad;ctx.fillRect(0,0,W,H);
+  // Darken outside while preserving the center card's full contrast.
+  ctx.save();ctx.fillStyle='#05070ab8';ctx.fillRect(0,0,W,H);ctx.globalCompositeOperation='destination-out';const hero=cards[1], lift=outCubic(clamp((u-1.15)/.34))*(1-smooth((u-3.15)/.48)), bob=u>1.5&&u<3.1?Math.sin((u-1.5)*Math.PI*2/1.33)*3:0;roundRect(ctx,hero.x-4,hero.y-4,hero.w+8,hero.h+8,17,'#fff');ctx.restore();
+  ctx.save();ctx.shadowColor='#0009';ctx.shadowBlur=24+lift*16;ctx.shadowOffsetX=-8;ctx.shadowOffsetY=12+lift*20;roundRect(ctx,hero.x,hero.y-lift*38+bob,hero.w,hero.h,14,'#1c2732','#f2cb8c66',1);ctx.restore();
+  ctx.save();ctx.translate(0,-lift*38+bob);roundRect(ctx,hero.x,hero.y,hero.w,hero.h,14,'#1c2732','#f5d8a4cc',1.4);text(ctx,'SPOTLIGHT / RECIPE',hero.x+18,hero.y+31,10,'#e2c995',750);text(ctx,'spotlight-hero-card',hero.x+18,hero.y+68,16,'#fff',720);text(ctx,'A single subject, in motion.',hero.x+18,hero.y+93,10,'#adb8c5',500);roundRect(ctx,hero.x+18,hero.y+121,76,22,7,MAIN_COLOR);text(ctx,'HERO SHOT',hero.x+56,hero.y+132,8,'#fff',750,'center');
+  const scan=clamp((u-1.45)/1.4);if(scan<1){ctx.save();ctx.strokeStyle='#f4d69b';ctx.lineWidth=2.4;ctx.setLineDash([48,hero.w*2+hero.h*2]);ctx.lineDashOffset=-scan*(hero.w*2+hero.h*2);ctx.strokeRect(hero.x-3,hero.y-3,hero.w+6,hero.h+6);ctx.restore()}ctx.restore();
+}
+function drawExploded(t,p){
+  const u=t-SHOTS[2].start, apart=clamp((u-.38)/1.05), together=clamp((u-2.65)/.52), decomp=apart*(1-smooth(together));
+  ctx.fillStyle=p.paper;ctx.fillRect(0,0,W,H);const shake=(u>3.16&&u<3.55)?13*Math.exp(-(u-3.16)*10):0;
+  ctx.save();ctx.translate(480+shake,270);ctx.scale(.76,.76);ctx.transform(1,Math.sin(18*Math.PI/180)*.22,-Math.sin(12*Math.PI/180)*.2,1,0,0);
+  const layers=[{z:-145,y:-134,h:42,type:'nav'},{z:-250,y:-76,h:118,type:'hero'},{z:260,y:57,h:112,type:'cards'},{z:320,y:184,h:35,type:'footer'}];
+  for(let i=0;i<layers.length;i++){const l=layers[i],delay=i*.1,raw=clamp((u-.38-delay)/.46), fly=easeBack(raw)*decomp, zz=l.z*fly, depthScale=1+zz/2100, yy=l.y-zz*.23,xx=(i%2?1:-1)*fly*5;ctx.save();ctx.translate(xx,yy);ctx.scale(depthScale,depthScale);ctx.shadowColor='#20293844';ctx.shadowBlur=8+Math.abs(zz)*.025;ctx.shadowOffsetY=8+Math.abs(zz)*.06;
+    if(l.type==='nav'){roundRect(ctx,-310,0,620,l.h,9,p.panel);roundRect(ctx,-285,15,80,7,4,MAIN_COLOR);for(let k=0;k<4;k++)roundRect(ctx,120+k*34,16,20,5,3,'#adb8c5')}
+    if(l.type==='hero'){roundRect(ctx,-310,0,620,l.h,12,p.panel);text(ctx,'CRAFT A SHOT',-280,35,12,'#8894a2',700);text(ctx,'One motion. One clear idea.',-280,74,23,p.ink,760);roundRect(ctx,200,31,72,56,10,MAIN_COLOR)}
+    if(l.type==='cards'){for(let k=0;k<3;k++){roundRect(ctx,-310+k*210,0,190,l.h,10,p.panel,'#d9dce0',1);roundRect(ctx,-294+k*210,17,33,6,3,[p.blue,p.teal,MAIN_COLOR][k]);roundRect(ctx,-294+k*210,39,144,5,3,'#26344424');roundRect(ctx,-294+k*210,54,97,5,3,'#26344418')}}
+    if(l.type==='footer'){roundRect(ctx,-310,0,620,l.h,8,'#d7d9dc');roundRect(ctx,-286,14,114,6,3,'#8894a2')}
+    ctx.restore()}
+  ctx.restore();
+}
+function drawLogo(t,p,shot){
+  const u=t-SHOTS[3].start;ctx.fillStyle=p.paper;ctx.fillRect(0,0,W,H);
+  const shrink=smooth((u-.06)/.95), ringScale=mix(5.4,1,shrink)*(1+Math.sin(Math.PI*clamp((u-.94)/.4))*.06*(u>.94&&u<1.34?1:0)), lock=smooth((u-1.05)/.42), markX=480-54*lock;
+  const halo=ctx.createRadialGradient(480,266,4,480,266,220*ringScale);halo.addColorStop(0,MAIN_COLOR+'55');halo.addColorStop(1,MAIN_COLOR+'00');ctx.fillStyle=halo;ctx.fillRect(0,0,W,H);
+  if(u<1.34){ctx.save();ctx.translate(480,270);ctx.scale(ringScale,ringScale);ctx.rotate((1-shrink)*2.6);ctx.beginPath();ctx.arc(0,0,29,-2.15,2.48);ctx.strokeStyle=MAIN_COLOR;ctx.lineWidth=5;ctx.lineCap='round';ctx.shadowColor=MAIN_COLOR;ctx.shadowBlur=18;ctx.stroke();ctx.restore()}
+  const iconAlpha=smooth((u-.8)/.48);ctx.save();ctx.translate(markX,270);ctx.globalAlpha=iconAlpha;roundRect(ctx,-22,-22,44,44,12,MAIN_COLOR);ctx.beginPath();ctx.moveTo(-7,-11);ctx.lineTo(12,0);ctx.lineTo(-7,11);ctx.closePath();ctx.fillStyle='#fff';ctx.fill();ctx.restore();
+  const word='video-shotcraft', start=1.18;ctx.font='700 31px system-ui,-apple-system,"Segoe UI",sans-serif';const wordWidth=ctx.measureText(word).width;const left=markX+37;for(let i=0;i<word.length;i++){const a=outCubic((u-(start+i*.012))/0.12);ctx.save();ctx.globalAlpha=a;text(ctx,word[i],left+ctx.measureText(word.slice(0,i)).width+(1-a)*8,270,31,p.ink,700);ctx.restore()}
+  if(u>=shot.endCardStart-SHOTS[3].start){const a=smooth((u-(shot.endCardStart-SHOTS[3].start))/.24);ctx.globalAlpha=a;text(ctx,'video-shotcraft を Codex で試した',480,352,16,p.ink,620,'center');ctx.globalAlpha=1}
+}
+function currentShot(t){return SHOTS.find((s,i)=>t>=s.start&&(t<s.end||i===SHOTS.length-1))||SHOTS[0]}
+function draw(t){
+  t=clamp(t,0,DUR);const shot=currentShot(t),p=shot.palette;
+  if(shot.id==='text-as-mask')drawMaskShot(t,p);else if(shot.id==='spotlight-hero-card')drawSpotlight(t,p);else if(shot.id==='space-camera-moves')drawExploded(t,p);else drawLogo(t,p,shot);
+  captionEl.textContent=shot.caption;captionEl.style.opacity='1';
+  seek.value=t;timeEl.textContent=`00:${String(Math.floor(t)).padStart(2,'0')} / 00:16`;
+  window.__filmReady=true;
+}
+function initAudio(){if(!audioCtx){const AC=window.AudioContext||window.webkitAudioContext;if(!AC)return;audioCtx=new AC();master=audioCtx.createGain();master.gain.value=soundOn?.12:0;master.connect(audioCtx.destination)}if(audioCtx.state==='suspended')audioCtx.resume();if(!toneTimer)toneTimer=window.setInterval(()=>{if(!playing||!soundOn||!audioCtx)return;const t=audioCtx.currentTime;const o=audioCtx.createOscillator(),g=audioCtx.createGain();o.type='sine';o.frequency.setValueAtTime(55,t);o.frequency.exponentialRampToValueAtTime(42,t+.42);g.gain.setValueAtTime(.0001,t);g.gain.exponentialRampToValueAtTime(.28,t+.025);g.gain.exponentialRampToValueAtTime(.0001,t+.5);o.connect(g);g.connect(master);o.start(t);o.stop(t+.52);const h=audioCtx.createOscillator(),hg=audioCtx.createGain();h.type='sine';h.frequency.setValueAtTime(330,t);hg.gain.setValueAtTime(.0001,t);hg.gain.exponentialRampToValueAtTime(.06,t+.012);hg.gain.exponentialRampToValueAtTime(.0001,t+.2);h.connect(hg);hg.connect(master);h.start(t);h.stop(t+.22)},850)}
+function frame(ts){if(!playing)return;if(!lastTick)lastTick=ts;now=Math.min(DUR,now+(ts-lastTick)/1000);lastTick=ts;draw(now);if(now>=DUR){playing=false;lastTick=0;playBtn.textContent='? リプレイ';return}raf=requestAnimationFrame(frame)}
+playBtn.addEventListener('click',()=>{if(playing){playing=false;lastTick=0;cancelAnimationFrame(raf);playBtn.textContent='? 再生';return}initAudio();if(now>=DUR)now=0;playing=true;lastTick=0;playBtn.textContent='Ⅱ 一時停止';cancelAnimationFrame(raf);raf=requestAnimationFrame(frame)});
+playBtn.addEventListener('contextmenu',e=>e.preventDefault());
+playBtn.addEventListener('dblclick',()=>{playing=false;lastTick=0;playBtn.textContent=now>=DUR?'? リプレイ':'? 再生'});
+seek.addEventListener('input',()=>{playing=false;lastTick=0;cancelAnimationFrame(raf);now=Number(seek.value);draw(now);playBtn.textContent=now>=DUR?'? リプレイ':'? 再生'});
+soundBtn.addEventListener('click',()=>{soundOn=!soundOn;soundBtn.textContent=soundOn?'音 ON':'音 OFF';soundBtn.setAttribute('aria-pressed',String(soundOn));if(master)master.gain.setTargetAtTime(soundOn?.12:0,audioCtx.currentTime,.03)});
+// Spacebar and keyboard controls follow native button/range behavior.
+draw(0);
+</script>
+</body>
+</html>
+
+
